@@ -4791,7 +4791,7 @@ export class BlitzOptions {
         price: number,
         balance: Balance
     ): Promise<BlitzOptionsOption> {
-        await this.sync?.waitForReload()
+        await this.sync?.waitUntilFresh()
         const request = new CallBinaryOptionsOpenBlitzOptionV2(
             active.id,
             direction,
@@ -4806,15 +4806,20 @@ export class BlitzOptions {
 
     /**
      * Sends an open-option request. When the broker rejects it because the commission changed (status 4117),
-     * stores the commission the broker reported so the next order uses it, and rethrows the error.
+     * stores the commission the broker reported, re-reads all commissions and rethrows the error.
+     * The order is never resent.
      * @private
      */
     private async openOption(request: Request<BinaryOptionsOptionV1>, activeId: number): Promise<BinaryOptionsOptionV1> {
         try {
             return await this.wsApiClient.doRequest<BinaryOptionsOptionV1>(request)
         } catch (e) {
-            if (e instanceof InvalidProfitPercentError && e.actualCommission !== undefined) {
-                this.actives.get(activeId)?.updateProfitCommission(e.actualCommission)
+            if (e instanceof InvalidProfitPercentError) {
+                if (e.actualCommission !== undefined) {
+                    this.actives.get(activeId)?.updateProfitCommission(e.actualCommission)
+                }
+                // The whole snapshot is likely stale (e.g. the trading group changed): re-read it.
+                this.sync?.onProfitPercentRejected()
             }
             throw e
         }
@@ -5188,7 +5193,7 @@ export class TurboOptions {
         price: number,
         balance: Balance
     ): Promise<TurboOptionsOption> {
-        await this.sync?.waitForReload()
+        await this.sync?.waitUntilFresh()
         const request = new CallBinaryOptionsOpenTurboOptionV2(
             instrument.activeId,
             Math.trunc(instrument.expiredAt.getTime() / 1000),
@@ -5203,15 +5208,20 @@ export class TurboOptions {
 
     /**
      * Sends an open-option request. When the broker rejects it because the commission changed (status 4117),
-     * stores the commission the broker reported so the next order uses it, and rethrows the error.
+     * stores the commission the broker reported, re-reads all commissions and rethrows the error.
+     * The order is never resent.
      * @private
      */
     private async openOption(request: Request<BinaryOptionsOptionV1>, activeId: number): Promise<BinaryOptionsOptionV1> {
         try {
             return await this.wsApiClient.doRequest<BinaryOptionsOptionV1>(request)
         } catch (e) {
-            if (e instanceof InvalidProfitPercentError && e.actualCommission !== undefined) {
-                this.actives.get(activeId)?.updateProfitCommission(e.actualCommission)
+            if (e instanceof InvalidProfitPercentError) {
+                if (e.actualCommission !== undefined) {
+                    this.actives.get(activeId)?.updateProfitCommission(e.actualCommission)
+                }
+                // The whole snapshot is likely stale (e.g. the trading group changed): re-read it.
+                this.sync?.onProfitPercentRejected()
             }
             throw e
         }
@@ -5790,7 +5800,7 @@ export class BinaryOptions {
         price: number,
         balance: Balance
     ): Promise<BinaryOptionsOption> {
-        await this.sync?.waitForReload()
+        await this.sync?.waitUntilFresh()
         const request = new CallBinaryOptionsOpenBinaryOptionV2(
             instrument.activeId,
             Math.trunc(instrument.expiredAt.getTime() / 1000),
@@ -5805,15 +5815,20 @@ export class BinaryOptions {
 
     /**
      * Sends an open-option request. When the broker rejects it because the commission changed (status 4117),
-     * stores the commission the broker reported so the next order uses it, and rethrows the error.
+     * stores the commission the broker reported, re-reads all commissions and rethrows the error.
+     * The order is never resent.
      * @private
      */
     private async openOption(request: Request<BinaryOptionsOptionV1>, activeId: number): Promise<BinaryOptionsOptionV1> {
         try {
             return await this.wsApiClient.doRequest<BinaryOptionsOptionV1>(request)
         } catch (e) {
-            if (e instanceof InvalidProfitPercentError && e.actualCommission !== undefined) {
-                this.actives.get(activeId)?.updateProfitCommission(e.actualCommission)
+            if (e instanceof InvalidProfitPercentError) {
+                if (e.actualCommission !== undefined) {
+                    this.actives.get(activeId)?.updateProfitCommission(e.actualCommission)
+                }
+                // The whole snapshot is likely stale (e.g. the trading group changed): re-read it.
+                this.sync?.onProfitPercentRejected()
             }
             throw e
         }
@@ -8633,6 +8648,7 @@ class WsApiClient {
     public readonly apiUrl: string
     private readonly onCurrentTimeChangedObserver: Observable<number> = new Observable<number>()
     private readonly onReconnectedObserver: Observable<void> = new Observable<void>()
+    private readonly onDisconnectedObserver: Observable<void> = new Observable<void>()
     private readonly platformId: number
     private readonly authMethod: AuthMethod
     private isBrowser = typeof window !== 'undefined';
@@ -8955,6 +8971,32 @@ class WsApiClient {
         this.onReconnectedObserver.unsubscribe(callback)
     }
 
+    /**
+     * Registers a callback invoked as soon as the connection is lost and a reconnect starts.
+     * @param callback - Callback function.
+     */
+    subscribeOnDisconnected(callback: () => void): void {
+        this.onDisconnectedObserver.subscribe(callback)
+    }
+
+    /**
+     * Removes a callback registered with {@link subscribeOnDisconnected}.
+     * @param callback - Callback function.
+     */
+    unsubscribeOnDisconnected(callback: () => void): void {
+        this.onDisconnectedObserver.unsubscribe(callback)
+    }
+
+    private notifyObservers(observable: Observable<void>): void {
+        for (const observer of observable.observers) {
+            try {
+                observer()
+            } catch {
+                // A failing observer must not break the reconnect flow.
+            }
+        }
+    }
+
     reconnect() {
         if (this.disconnecting || this.reconnecting || this.authenticationFailed) {
             return;
@@ -8962,6 +9004,7 @@ class WsApiClient {
 
         this.reconnecting = true;
         this.consecutiveReauthFailures = 0;
+        this.notifyObservers(this.onDisconnectedObserver);
         this.onConnectionStateChanged?.(WsConnectionStateEnum.Disconnected)
 
         const attemptReconnect = async () => {
@@ -8971,10 +9014,12 @@ class WsApiClient {
             }
 
             this.connect().then(() => {
-                // Notify before restoring subscriptions so that data re-reads start immediately:
+                // Restore subscriptions first (frames are ordered), then let facades re-read their data:
                 // the new session may belong to another trading group.
-                this.onReconnectedObserver.notify();
-                this.resubscribeAll();
+                this.resubscribeAll().catch(() => {
+                    // A rejected subscription must not surface as an unhandled rejection on every reconnect.
+                });
+                this.notifyObservers(this.onReconnectedObserver);
                 this.reconnectTimeout = this.initialReconnectTimeout;
                 this.reconnecting = false;
             }).catch((err) => {
@@ -11009,6 +11054,7 @@ export class InvalidProfitPercentError extends Error {
     ) {
         super(message)
         this.name = 'InvalidProfitPercentError'
+        Object.setPrototypeOf(this, new.target.prototype)
     }
 
     /**
@@ -11083,26 +11129,48 @@ type OptionsInstrumentType = 'blitz-option' | 'turbo-option' | 'binary-option'
 /**
  * Keeps blitz/turbo/binary actives in sync with the trading group of the current WebSocket session:
  * loads personalised initialization data, applies trading group commission changes as they are pushed,
- * and re-reads the data after a reconnect (a new session may belong to another trading group).
+ * and re-reads the data after a reconnect (a new session may belong to another trading group) or after
+ * a 4117 rejection.
+ *
+ * From the moment the connection drops until fresh data is loaded the data is marked stale, and orders
+ * wait for it (bounded) so that they are not sent with the previous session's commission.
  * @internal
  */
 class OptionsActivesSync {
     private static readonly refreshIntervalMs = 600000
-    private static readonly reloadWaitTimeoutMs = 5000
+    private static readonly staleWaitTimeoutMs = 5000
+    private static readonly loadTimeoutMs = 10000
+    private static readonly retryInitialDelayMs = 1000
+    private static readonly retryMaxDelayMs = 30000
 
     private readonly paramsChangedRequest: SubscribeTradingSettingsOptionTradingGroupParamsChangedV1
-    private reloadPromise: Promise<void> | undefined
+    private reloadPromise: Promise<boolean> | undefined
+    private reloadAgain = false
+    private readonly pushedDuringReload: Map<number, number> = new Map<number, number>()
+    private stale: { promise: Promise<void>, resolve: () => void } | undefined
+    private retryTimer: NodeJS.Timeout | undefined
+    private retryDelayMs = OptionsActivesSync.retryInitialDelayMs
     private intervalId: NodeJS.Timeout | undefined
+    private closed = false
+
+    private readonly onDisconnected = (): void => {
+        this.markStale()
+    }
 
     private readonly onReconnected = (): void => {
-        void this.reload()
+        this.markStale()
+        this.requestReload()
     }
 
     private readonly onParamsChanged = (event: OptionTradingGroupParamsChangedV1): void => {
         if (event.commission !== undefined && Number.isFinite(event.activeId)) {
             this.applyCommission(event.activeId, event.commission)
+            if (this.reloadPromise) {
+                // Newer than the snapshot being loaded: re-apply it once the snapshot lands.
+                this.pushedDuringReload.set(event.activeId, event.commission)
+            }
         } else {
-            void this.reload()
+            this.requestReload()
         }
     }
 
@@ -11116,40 +11184,40 @@ class OptionsActivesSync {
     }
 
     async start(): Promise<void> {
-        await this.load()
+        // Subscribe before loading so that no push is lost between the snapshot and the subscription.
         this.wsApiClient.subscribe(this.paramsChangedRequest, this.onParamsChanged).catch(() => {
-            // Without push updates the data is still re-read after reconnects and periodically.
+            // Without push updates the data is still re-read after reconnects, on 4117 and periodically.
         })
-        this.wsApiClient.subscribeOnReconnected(this.onReconnected)
-        this.intervalId = setInterval(() => void this.reload(), OptionsActivesSync.refreshIntervalMs)
-    }
-
-    /**
-     * Re-reads initialization data. Concurrent calls share one request.
-     */
-    reload(): Promise<void> {
-        if (!this.reloadPromise) {
-            this.reloadPromise = this.load()
-                .catch(() => {
-                    // Keep the previous data; the next reconnect or refresh will try again.
-                })
-                .finally(() => {
-                    this.reloadPromise = undefined
-                })
+        try {
+            this.applyInitializationData(await this.loadWithTimeout())
+        } catch (e) {
+            this.close()
+            throw e
         }
-        return this.reloadPromise
+        this.wsApiClient.subscribeOnDisconnected(this.onDisconnected)
+        this.wsApiClient.subscribeOnReconnected(this.onReconnected)
+        this.intervalId = setInterval(() => this.requestReload(), OptionsActivesSync.refreshIntervalMs)
     }
 
     /**
-     * Waits for an in-flight re-read so that an order is not sent with the previous session's commission.
+     * Called when an order was rejected with 4117: marks the data stale and re-reads it.
      */
-    async waitForReload(timeoutMs: number = OptionsActivesSync.reloadWaitTimeoutMs): Promise<void> {
-        if (!this.reloadPromise) {
+    onProfitPercentRejected(): void {
+        this.markStale()
+        this.requestReload()
+    }
+
+    /**
+     * Waits (bounded) until stale data has been re-read. Returns immediately when the data is fresh;
+     * periodic refreshes do not delay orders.
+     */
+    async waitUntilFresh(timeoutMs: number = OptionsActivesSync.staleWaitTimeoutMs): Promise<void> {
+        if (!this.stale) {
             return
         }
         let timer: NodeJS.Timeout | undefined
         await Promise.race([
-            this.reloadPromise,
+            this.stale.promise,
             new Promise<void>((resolve) => {
                 timer = setTimeout(resolve, timeoutMs)
             }),
@@ -11158,18 +11226,114 @@ class OptionsActivesSync {
     }
 
     close(): void {
+        this.closed = true
         if (this.intervalId) {
             clearInterval(this.intervalId)
         }
+        if (this.retryTimer) {
+            clearTimeout(this.retryTimer)
+            this.retryTimer = undefined
+        }
+        this.wsApiClient.unsubscribeOnDisconnected(this.onDisconnected)
         this.wsApiClient.unsubscribeOnReconnected(this.onReconnected)
         this.wsApiClient.unsubscribe(this.paramsChangedRequest).catch(() => {
             // The connection may already be closed.
         })
+        this.markFresh()
     }
 
-    private async load(): Promise<void> {
-        const data = await this.wsApiClient.doRequest<InitializationDataV3>(new CallBinaryOptionsGetInitializationDataV4())
-        this.applyInitializationData(data)
+    /**
+     * Starts a re-read, or schedules one more after the in-flight re-read if it may already be outdated.
+     */
+    private requestReload(): void {
+        if (this.closed) {
+            return
+        }
+        if (this.reloadPromise) {
+            this.reloadAgain = true
+            return
+        }
+        void this.reload()
+    }
+
+    private reload(): Promise<boolean> {
+        if (this.reloadPromise) {
+            return this.reloadPromise
+        }
+        if (this.retryTimer) {
+            clearTimeout(this.retryTimer)
+            this.retryTimer = undefined
+        }
+        this.pushedDuringReload.clear()
+        this.reloadPromise = this.loadWithTimeout()
+            .then((data) => {
+                if (this.closed) {
+                    return false
+                }
+                this.applyInitializationData(data)
+                for (const [activeId, commission] of this.pushedDuringReload) {
+                    this.applyCommission(activeId, commission)
+                }
+                this.retryDelayMs = OptionsActivesSync.retryInitialDelayMs
+                this.markFresh()
+                return true
+            }, () => {
+                this.scheduleRetry()
+                return false
+            })
+            .finally(() => {
+                this.reloadPromise = undefined
+                this.pushedDuringReload.clear()
+                if (this.reloadAgain) {
+                    this.reloadAgain = false
+                    this.requestReload()
+                }
+            })
+        return this.reloadPromise
+    }
+
+    /**
+     * Retries a failed re-read with backoff while the data is stale (after a reconnect or a 4117).
+     */
+    private scheduleRetry(): void {
+        if (this.closed || !this.stale || this.retryTimer) {
+            return
+        }
+        this.retryTimer = setTimeout(() => {
+            this.retryTimer = undefined
+            this.requestReload()
+        }, this.retryDelayMs)
+        this.retryDelayMs = Math.min(this.retryDelayMs * 2, OptionsActivesSync.retryMaxDelayMs)
+    }
+
+    private markStale(): void {
+        if (this.stale || this.closed) {
+            return
+        }
+        let resolve!: () => void
+        const promise = new Promise<void>((r) => {
+            resolve = r
+        })
+        this.stale = {promise, resolve}
+    }
+
+    private markFresh(): void {
+        this.stale?.resolve()
+        this.stale = undefined
+    }
+
+    private async loadWithTimeout(): Promise<InitializationDataV3> {
+        let timer: NodeJS.Timeout | undefined
+        try {
+            return await Promise.race([
+                this.wsApiClient.doRequest<InitializationDataV3>(new CallBinaryOptionsGetInitializationDataV4()),
+                new Promise<never>((_, reject) => {
+                    timer = setTimeout(() => reject(new Error('initialization data request timed out')), OptionsActivesSync.loadTimeoutMs)
+                }),
+            ])
+        } finally {
+            clearTimeout(timer)
+        }
     }
 }
 
