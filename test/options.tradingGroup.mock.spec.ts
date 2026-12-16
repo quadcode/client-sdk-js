@@ -101,7 +101,7 @@ describe('Blitz/Turbo options follow the session trading group', () => {
                         if (body.profit_percent !== 100 - groupCommission) {
                             return reply({
                                 message: 'The option has not been purchased because of the profit rate change.',
-                                result: {actual_commission: groupCommission, request_id: null},
+                                result: {actual_commission: {active_id: body.active_id, commission: groupCommission, option_type: body.option_type_id}, request_id: null},
                             }, {name: 'option', status: 4117})
                         }
                         return reply({

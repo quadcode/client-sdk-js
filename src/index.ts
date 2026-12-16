@@ -11022,11 +11022,13 @@ export class InvalidProfitPercentError extends Error {
 function createOpenOptionError(status: number, data: any): Error {
     const message = `request is failed with status ${status} and message: ${data?.message}`
     if (status === 4117) {
-        const actualCommission = data?.result?.actual_commission
+        // result.actual_commission: {active_id, commission, option_type}
+        const actual = data?.result?.actual_commission
+        const commission = typeof actual === 'number' ? actual : actual?.commission
         return new InvalidProfitPercentError(
             message,
             status,
-            typeof actualCommission === 'number' ? actualCommission : undefined,
+            typeof commission === 'number' ? commission : undefined,
             data,
         )
     }
