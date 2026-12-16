@@ -4720,22 +4720,19 @@ export class BlitzOptions {
     private readonly wsApiClient: WsApiClient
 
     /**
-     * Timer for periodical actives list update.
+     * Keeps actives (schedules and trading group commissions) in sync with the current WebSocket session.
      * @private
      */
-    private intervalId: NodeJS.Timeout | undefined
+    private sync: OptionsActivesSync | undefined
 
     /**
-     * Creates instance from DTO.
-     * @param activesMsg - actives data transfer object.
+     * Creates class instance.
      * @param wsApiClient - Instance of WebSocket API client.
      * @internal
      * @private
      */
-    private constructor(activesMsg: InitializationDataV3BlitzActive[], wsApiClient: WsApiClient) {
+    private constructor(wsApiClient: WsApiClient) {
         this.wsApiClient = wsApiClient
-
-        this.updateActives(activesMsg)
     }
 
     /**
@@ -4743,14 +4740,15 @@ export class BlitzOptions {
      * @param wsApiClient - Instance of WebSocket API client.
      */
     public static async create(wsApiClient: WsApiClient): Promise<BlitzOptions> {
-        const initializationData = await wsApiClient.doRequest<InitializationDataV3>(new CallBinaryOptionsGetInitializationDataV3())
+        const blitzOptions = new BlitzOptions(wsApiClient)
 
-        const blitzOptions = new BlitzOptions(initializationData.blitzActives, wsApiClient)
-
-        blitzOptions.intervalId = setInterval(async () => {
-            const response = await wsApiClient.doRequest<InitializationDataV3>(new CallBinaryOptionsGetInitializationDataV3())
-            blitzOptions.updateActives(response.blitzActives)
-        }, 600000)
+        blitzOptions.sync = new OptionsActivesSync(
+            wsApiClient,
+            'blitz-option',
+            (data: InitializationDataV3) => blitzOptions.updateActives(data.blitzActives),
+            (activeId: number, commission: number) => blitzOptions.actives.get(activeId)?.updateProfitCommission(commission),
+        )
+        await blitzOptions.sync.start()
 
         return blitzOptions
     }
@@ -4793,6 +4791,7 @@ export class BlitzOptions {
         price: number,
         balance: Balance
     ): Promise<BlitzOptionsOption> {
+        await this.sync?.waitUntilFresh()
         const request = new CallBinaryOptionsOpenBlitzOptionV2(
             active.id,
             direction,
@@ -4801,8 +4800,29 @@ export class BlitzOptions {
             balance.id,
             active.profitPercent(),
         )
-        const response = await this.wsApiClient.doRequest<BinaryOptionsOptionV1>(request)
+        const response = await this.openOption(request, active.id)
         return new BlitzOptionsOption(response)
+    }
+
+    /**
+     * Sends an open-option request. When the broker rejects it because the commission changed (status 4117),
+     * stores the commission the broker reported, re-reads all commissions and rethrows the error.
+     * The order is never resent.
+     * @private
+     */
+    private async openOption(request: Request<BinaryOptionsOptionV1>, activeId: number): Promise<BinaryOptionsOptionV1> {
+        try {
+            return await this.wsApiClient.doRequest<BinaryOptionsOptionV1>(request)
+        } catch (e) {
+            if (e instanceof InvalidProfitPercentError) {
+                if (e.actualCommission !== undefined) {
+                    this.actives.get(activeId)?.updateProfitCommission(e.actualCommission)
+                }
+                // The whole snapshot is likely stale (e.g. the trading group changed): re-read it.
+                this.sync?.onProfitPercentRejected()
+            }
+            throw e
+        }
     }
 
     /**
@@ -4825,9 +4845,7 @@ export class BlitzOptions {
      * Closes the instance.
      */
     public close() {
-        if (this.intervalId) {
-            clearInterval(this.intervalId)
-        }
+        this.sync?.close()
     }
 }
 
@@ -4983,11 +5001,20 @@ export class BlitzOptionsActive {
         this.ticker = msg.ticker
         this.expirationTimes = msg.expirationTimes
         this.isSuspended = msg.isSuspended
-        this.profitCommissionPercent = msg.profitCommission
+        this.updateProfitCommission(msg.profitCommission)
         this.schedule = []
         for (const index in msg.schedule) {
             this.schedule.push(new BlitzOptionsActiveTradingSession(msg.schedule[index][0], msg.schedule[index][1]))
         }
+    }
+
+    /**
+     * Updates the commission of the session's trading group.
+     * @param commission - Commission percent.
+     * @internal
+     */
+    updateProfitCommission(commission: number): void {
+        this.profitCommissionPercent = commission
     }
 }
 
@@ -5097,22 +5124,19 @@ export class TurboOptions {
     private readonly wsApiClient: WsApiClient
 
     /**
-     * Timer for periodical actives list update.
+     * Keeps actives (schedules and trading group commissions) in sync with the current WebSocket session.
      * @private
      */
-    private intervalId: NodeJS.Timeout | undefined
+    private sync: OptionsActivesSync | undefined
 
     /**
      * Creates class instance.
-     * @param activesMsg - Actives data transfer object.
      * @param wsApiClient - Instance of WebSocket API client.
      * @internal
      * @private
      */
-    private constructor(activesMsg: InitializationDataV3TurboActive[], wsApiClient: WsApiClient) {
+    private constructor(wsApiClient: WsApiClient) {
         this.wsApiClient = wsApiClient
-
-        this.updateActives(activesMsg)
     }
 
     /**
@@ -5120,14 +5144,15 @@ export class TurboOptions {
      * @param wsApiClient - Instance of WebSocket API client.
      */
     public static async create(wsApiClient: WsApiClient): Promise<TurboOptions> {
-        const initializationData = await wsApiClient.doRequest<InitializationDataV3>(new CallBinaryOptionsGetInitializationDataV3())
+        const turboOptions = new TurboOptions(wsApiClient)
 
-        const turboOptions = new TurboOptions(initializationData.turboActives, wsApiClient)
-
-        turboOptions.intervalId = setInterval(async () => {
-            const response = await wsApiClient.doRequest<InitializationDataV3>(new CallBinaryOptionsGetInitializationDataV3())
-            turboOptions.updateActives(response.turboActives)
-        }, 600000)
+        turboOptions.sync = new OptionsActivesSync(
+            wsApiClient,
+            'turbo-option',
+            (data: InitializationDataV3) => turboOptions.updateActives(data.turboActives),
+            (activeId: number, commission: number) => turboOptions.actives.get(activeId)?.updateProfitCommission(commission),
+        )
+        await turboOptions.sync.start()
 
         return turboOptions
     }
@@ -5168,6 +5193,7 @@ export class TurboOptions {
         price: number,
         balance: Balance
     ): Promise<TurboOptionsOption> {
+        await this.sync?.waitUntilFresh()
         const request = new CallBinaryOptionsOpenTurboOptionV2(
             instrument.activeId,
             Math.trunc(instrument.expiredAt.getTime() / 1000),
@@ -5176,8 +5202,29 @@ export class TurboOptions {
             balance.id,
             instrument.profitPercent(),
         )
-        const response = await this.wsApiClient.doRequest<BinaryOptionsOptionV1>(request)
+        const response = await this.openOption(request, instrument.activeId)
         return new TurboOptionsOption(response)
+    }
+
+    /**
+     * Sends an open-option request. When the broker rejects it because the commission changed (status 4117),
+     * stores the commission the broker reported, re-reads all commissions and rethrows the error.
+     * The order is never resent.
+     * @private
+     */
+    private async openOption(request: Request<BinaryOptionsOptionV1>, activeId: number): Promise<BinaryOptionsOptionV1> {
+        try {
+            return await this.wsApiClient.doRequest<BinaryOptionsOptionV1>(request)
+        } catch (e) {
+            if (e instanceof InvalidProfitPercentError) {
+                if (e.actualCommission !== undefined) {
+                    this.actives.get(activeId)?.updateProfitCommission(e.actualCommission)
+                }
+                // The whole snapshot is likely stale (e.g. the trading group changed): re-read it.
+                this.sync?.onProfitPercentRejected()
+            }
+            throw e
+        }
     }
 
     /**
@@ -5200,9 +5247,7 @@ export class TurboOptions {
      * Closes the instance.
      */
     public close() {
-        if (this.intervalId) {
-            clearInterval(this.intervalId)
-        }
+        this.sync?.close()
 
         this.actives.forEach((active) => {
             active.close()
@@ -5342,7 +5387,7 @@ export class TurboOptionsActive {
         this.ticker = msg.ticker
         this.isSuspended = msg.isSuspended
         this.isBuyback = msg.isBuyback
-        this.profitCommissionPercent = msg.profitCommission
+        this.updateProfitCommission(msg.profitCommission)
         this.optionCount = msg.optionCount
         this.expirationTimes = msg.expirationTimes
         this.schedule = []
@@ -5364,6 +5409,16 @@ export class TurboOptionsActive {
         return this.schedule.findIndex((session: TurboOptionsActiveTradingSession): boolean => {
             return session.from.getTime() <= atUnixTimeMilli && session.to.getTime() >= atUnixTimeMilli
         }) >= 0
+    }
+
+    /**
+     * Updates the commission of the session's trading group, including already generated instruments.
+     * @param commission - Commission percent.
+     * @internal
+     */
+    updateProfitCommission(commission: number): void {
+        this.profitCommissionPercent = commission
+        this.instrumentsFacade?.updateProfitCommission(commission)
     }
 
     /**
@@ -5493,7 +5548,7 @@ export class TurboOptionsActiveInstruments {
                         )
                     )
                 } else {
-                    this.instruments.get(key)!.update(this.active.deadtime)
+                    this.instruments.get(key)!.update(this.active.deadtime, this.active.profitCommissionPercent)
                 }
                 instrumentExpirationUnixTime += expirationSize
             }
@@ -5503,6 +5558,17 @@ export class TurboOptionsActiveInstruments {
             if (!generatedInstrumentsKeys.includes(index)) {
                 this.instruments.delete(index)
             }
+        }
+    }
+
+    /**
+     * Applies a new commission to all generated instruments.
+     * @param commission - Commission percent.
+     * @internal
+     */
+    updateProfitCommission(commission: number): void {
+        for (const instrument of this.instruments.values()) {
+            instrument.profitCommissionPercent = commission
         }
     }
 
@@ -5576,8 +5642,11 @@ export class TurboOptionsActiveInstrument {
      * @param deadtime - How many seconds before expiration time the ability to purchase options for this instrument will not be allowed.
      * @private
      */
-    update(deadtime: number): void {
+    update(deadtime: number, profitCommissionPercent?: number): void {
         this.deadtime = deadtime
+        if (profitCommissionPercent !== undefined) {
+            this.profitCommissionPercent = profitCommissionPercent
+        }
     }
 }
 
@@ -5662,22 +5731,19 @@ export class BinaryOptions {
     private readonly wsApiClient: WsApiClient
 
     /**
-     * Timer for periodical actives list update.
+     * Keeps actives (schedules and trading group commissions) in sync with the current WebSocket session.
      * @private
      */
-    private intervalId: NodeJS.Timeout | undefined
+    private sync: OptionsActivesSync | undefined
 
     /**
-     * Creates instance from DTO.
-     * @param activesMsg - actives data transfer object.
+     * Creates class instance.
      * @param wsApiClient - Instance of WebSocket API client.
      * @internal
      * @private
      */
-    private constructor(activesMsg: InitializationDataV3BinaryActive[], wsApiClient: WsApiClient) {
+    private constructor(wsApiClient: WsApiClient) {
         this.wsApiClient = wsApiClient
-
-        this.updateActives(activesMsg)
     }
 
     /**
@@ -5685,14 +5751,15 @@ export class BinaryOptions {
      * @param wsApiClient - Instance of WebSocket API client.
      */
     public static async create(wsApiClient: WsApiClient): Promise<BinaryOptions> {
-        const initializationData = await wsApiClient.doRequest<InitializationDataV3>(new CallBinaryOptionsGetInitializationDataV3())
+        const binaryOptions = new BinaryOptions(wsApiClient)
 
-        const binaryOptions = new BinaryOptions(initializationData.binaryActives, wsApiClient)
-
-        binaryOptions.intervalId = setInterval(async () => {
-            const response = await wsApiClient.doRequest<InitializationDataV3>(new CallBinaryOptionsGetInitializationDataV3())
-            binaryOptions.updateActives(response.binaryActives)
-        }, 600000)
+        binaryOptions.sync = new OptionsActivesSync(
+            wsApiClient,
+            'binary-option',
+            (data: InitializationDataV3) => binaryOptions.updateActives(data.binaryActives),
+            (activeId: number, commission: number) => binaryOptions.actives.get(activeId)?.updateProfitCommission(commission),
+        )
+        await binaryOptions.sync.start()
 
         return binaryOptions
     }
@@ -5733,6 +5800,7 @@ export class BinaryOptions {
         price: number,
         balance: Balance
     ): Promise<BinaryOptionsOption> {
+        await this.sync?.waitUntilFresh()
         const request = new CallBinaryOptionsOpenBinaryOptionV2(
             instrument.activeId,
             Math.trunc(instrument.expiredAt.getTime() / 1000),
@@ -5741,8 +5809,29 @@ export class BinaryOptions {
             balance.id,
             instrument.profitPercent(),
         )
-        const response = await this.wsApiClient.doRequest<BinaryOptionsOptionV1>(request)
+        const response = await this.openOption(request, instrument.activeId)
         return new BinaryOptionsOption(response)
+    }
+
+    /**
+     * Sends an open-option request. When the broker rejects it because the commission changed (status 4117),
+     * stores the commission the broker reported, re-reads all commissions and rethrows the error.
+     * The order is never resent.
+     * @private
+     */
+    private async openOption(request: Request<BinaryOptionsOptionV1>, activeId: number): Promise<BinaryOptionsOptionV1> {
+        try {
+            return await this.wsApiClient.doRequest<BinaryOptionsOptionV1>(request)
+        } catch (e) {
+            if (e instanceof InvalidProfitPercentError) {
+                if (e.actualCommission !== undefined) {
+                    this.actives.get(activeId)?.updateProfitCommission(e.actualCommission)
+                }
+                // The whole snapshot is likely stale (e.g. the trading group changed): re-read it.
+                this.sync?.onProfitPercentRejected()
+            }
+            throw e
+        }
     }
 
     /**
@@ -5765,9 +5854,7 @@ export class BinaryOptions {
      * Closes the instance.
      */
     public close() {
-        if (this.intervalId) {
-            clearInterval(this.intervalId)
-        }
+        this.sync?.close()
 
         this.actives.forEach((active) => {
             active.close()
@@ -5920,7 +6007,7 @@ export class BinaryOptionsActive {
         this.isSuspended = msg.isSuspended
         this.expirationTimes = msg.expirationTimes
         this.optionCount = msg.optionCount
-        this.profitCommissionPercent = msg.profitCommission
+        this.updateProfitCommission(msg.profitCommission)
 
         this.schedule = []
         for (const index in msg.schedule) {
@@ -5946,6 +6033,16 @@ export class BinaryOptionsActive {
         return this.schedule.findIndex((session: BinaryOptionsActiveTradingSession): boolean => {
             return session.from.getTime() <= atUnixTimeMilli && session.to.getTime() >= atUnixTimeMilli
         }) >= 0
+    }
+
+    /**
+     * Updates the commission of the session's trading group, including already generated instruments.
+     * @param commission - Commission percent.
+     * @internal
+     */
+    updateProfitCommission(commission: number): void {
+        this.profitCommissionPercent = commission
+        this.instrumentsFacade?.updateProfitCommission(commission)
     }
 
     /**
@@ -6096,7 +6193,7 @@ export class BinaryOptionsActiveInstruments {
                         )
                     )
                 }
-                this.instruments.get(key)!.update(this.active.deadtime)
+                this.instruments.get(key)!.update(this.active.deadtime, this.active.profitCommissionPercent)
                 instrumentExpirationUnixTime += expirationSize
             }
         }
@@ -6120,7 +6217,7 @@ export class BinaryOptionsActiveInstruments {
                     )
                 )
             }
-            this.instruments.get(key)!.update(this.active.deadtime)
+            this.instruments.get(key)!.update(this.active.deadtime, this.active.profitCommissionPercent)
         }
 
         for (const index in this.instruments) {
@@ -6130,6 +6227,17 @@ export class BinaryOptionsActiveInstruments {
         }
 
         this.scheduleNextGeneration()
+    }
+
+    /**
+     * Applies a new commission to all generated instruments.
+     * @param commission - Commission percent.
+     * @internal
+     */
+    updateProfitCommission(commission: number): void {
+        for (const instrument of this.instruments.values()) {
+            instrument.profitCommissionPercent = commission
+        }
     }
 
     /**
@@ -6202,8 +6310,11 @@ export class BinaryOptionsActiveInstrument {
      * @param deadtime - How many seconds before expiration time the ability to purchase options for this instrument will not be allowed.
      * @private
      */
-    update(deadtime: number): void {
+    update(deadtime: number, profitCommissionPercent?: number): void {
         this.deadtime = deadtime
+        if (profitCommissionPercent !== undefined) {
+            this.profitCommissionPercent = profitCommissionPercent
+        }
     }
 }
 
@@ -8536,6 +8647,8 @@ class WsApiClient {
      */
     public readonly apiUrl: string
     private readonly onCurrentTimeChangedObserver: Observable<number> = new Observable<number>()
+    private readonly onReconnectedObserver: Observable<void> = new Observable<void>()
+    private readonly onDisconnectedObserver: Observable<void> = new Observable<void>()
     private readonly platformId: number
     private readonly authMethod: AuthMethod
     private isBrowser = typeof window !== 'undefined';
@@ -8842,6 +8955,48 @@ class WsApiClient {
     }
 
 
+    /**
+     * Registers a callback invoked after the connection has been re-established and re-authenticated.
+     * @param callback - Callback function.
+     */
+    subscribeOnReconnected(callback: () => void): void {
+        this.onReconnectedObserver.subscribe(callback)
+    }
+
+    /**
+     * Removes a callback registered with {@link subscribeOnReconnected}.
+     * @param callback - Callback function.
+     */
+    unsubscribeOnReconnected(callback: () => void): void {
+        this.onReconnectedObserver.unsubscribe(callback)
+    }
+
+    /**
+     * Registers a callback invoked as soon as the connection is lost and a reconnect starts.
+     * @param callback - Callback function.
+     */
+    subscribeOnDisconnected(callback: () => void): void {
+        this.onDisconnectedObserver.subscribe(callback)
+    }
+
+    /**
+     * Removes a callback registered with {@link subscribeOnDisconnected}.
+     * @param callback - Callback function.
+     */
+    unsubscribeOnDisconnected(callback: () => void): void {
+        this.onDisconnectedObserver.unsubscribe(callback)
+    }
+
+    private notifyObservers(observable: Observable<void>): void {
+        for (const observer of observable.observers) {
+            try {
+                observer()
+            } catch {
+                // A failing observer must not break the reconnect flow.
+            }
+        }
+    }
+
     reconnect() {
         if (this.disconnecting || this.reconnecting || this.authenticationFailed) {
             return;
@@ -8849,6 +9004,7 @@ class WsApiClient {
 
         this.reconnecting = true;
         this.consecutiveReauthFailures = 0;
+        this.notifyObservers(this.onDisconnectedObserver);
         this.onConnectionStateChanged?.(WsConnectionStateEnum.Disconnected)
 
         const attemptReconnect = async () => {
@@ -8858,7 +9014,12 @@ class WsApiClient {
             }
 
             this.connect().then(() => {
-                this.resubscribeAll();
+                // Restore subscriptions first (frames are ordered), then let facades re-read their data:
+                // the new session may belong to another trading group.
+                this.resubscribeAll().catch(() => {
+                    // A rejected subscription must not surface as an unhandled rejection on every reconnect.
+                });
+                this.notifyObservers(this.onReconnectedObserver);
                 this.reconnectTimeout = this.initialReconnectTimeout;
                 this.reconnecting = false;
             }).catch((err) => {
@@ -10496,6 +10657,10 @@ class CallBinaryOptionsOpenBinaryOptionV2 implements Request<BinaryOptionsOption
         return new BinaryOptionsOptionV1(data)
     }
 
+    createError(status: number, data: any): Error {
+        return createOpenOptionError(status, data)
+    }
+
     resultOnly(): boolean {
         return false
     }
@@ -10675,6 +10840,10 @@ class CallBinaryOptionsOpenBlitzOptionV2 implements Request<BinaryOptionsOptionV
         return new BinaryOptionsOptionV1(data)
     }
 
+    createError(status: number, data: any): Error {
+        return createOpenOptionError(status, data)
+    }
+
     resultOnly(): boolean {
         return false
     }
@@ -10713,6 +10882,10 @@ class CallBinaryOptionsOpenTurboOptionV2 implements Request<BinaryOptionsOptionV
 
     createResponse(data: any): BinaryOptionsOptionV1 {
         return new BinaryOptionsOptionV1(data)
+    }
+
+    createError(status: number, data: any): Error {
+        return createOpenOptionError(status, data)
     }
 
     resultOnly(): boolean {
@@ -10863,7 +11036,312 @@ class CallDigitalOptionsPlaceDigitalOptionV3 implements Request<DigitalOptionPla
     }
 }
 
-class CallBinaryOptionsGetInitializationDataV3 implements Request<InitializationDataV3> {
+/**
+ * Error of an open-option request rejected because the sent profit percent does not match the current one
+ * (status 4117). No option is opened.
+ */
+export class InvalidProfitPercentError extends Error {
+    /**
+     * @param status - Response status (4117).
+     * @param actualCommission - Commission currently applied by the broker, if reported.
+     * @param details - Raw error payload.
+     */
+    public constructor(
+        message: string,
+        public readonly status: number,
+        public readonly actualCommission: number | undefined,
+        public readonly details: any,
+    ) {
+        super(message)
+        this.name = 'InvalidProfitPercentError'
+        Object.setPrototypeOf(this, new.target.prototype)
+    }
+
+    /**
+     * Profit percent currently applied by the broker, if reported.
+     */
+    public actualProfitPercent(): number | undefined {
+        return this.actualCommission === undefined ? undefined : 100 - this.actualCommission
+    }
+}
+
+function createOpenOptionError(status: number, data: any): Error {
+    const message = `request is failed with status ${status} and message: ${data?.message}`
+    if (status === 4117) {
+        // result.actual_commission: {active_id, commission, option_type}
+        const actual = data?.result?.actual_commission
+        const commission = typeof actual === 'number' ? actual : actual?.commission
+        return new InvalidProfitPercentError(
+            message,
+            status,
+            typeof commission === 'number' ? commission : undefined,
+            data,
+        )
+    }
+    return Object.assign(new Error(message), {status, details: data})
+}
+
+/**
+ * trading-settings.{blitz,turbo,binary}-option-trading-group-params-changed 1.0.
+ * Routed by the gateway to the trading group of the current session.
+ */
+class SubscribeTradingSettingsOptionTradingGroupParamsChangedV1 implements SubscribeRequest<OptionTradingGroupParamsChangedV1> {
+    constructor(private readonly instrumentType: OptionsInstrumentType) {
+    }
+
+    messageName() {
+        return 'subscribeMessage'
+    }
+
+    messageBody() {
+        return {
+            name: `${this.eventMicroserviceName()}.${this.eventName()}`,
+            version: '1.0',
+        }
+    }
+
+    eventMicroserviceName() {
+        return 'trading-settings'
+    }
+
+    eventName() {
+        return `${this.instrumentType}-trading-group-params-changed`
+    }
+
+    createEvent(data: any): OptionTradingGroupParamsChangedV1 {
+        return new OptionTradingGroupParamsChangedV1(data)
+    }
+}
+
+class OptionTradingGroupParamsChangedV1 {
+    activeId: number
+    commission: number | undefined
+
+    constructor(data: { active_id: number, commissions?: { value?: number } | number }) {
+        this.activeId = data.active_id
+        const value = typeof data.commissions === 'number' ? data.commissions : data.commissions?.value
+        this.commission = typeof value === 'number' ? value : undefined
+    }
+}
+
+type OptionsInstrumentType = 'blitz-option' | 'turbo-option' | 'binary-option'
+
+/**
+ * Keeps blitz/turbo/binary actives in sync with the trading group of the current WebSocket session:
+ * loads personalised initialization data, applies trading group commission changes as they are pushed,
+ * and re-reads the data after a reconnect (a new session may belong to another trading group) or after
+ * a 4117 rejection.
+ *
+ * From the moment the connection drops until fresh data is loaded the data is marked stale, and orders
+ * wait for it (bounded) so that they are not sent with the previous session's commission.
+ * @internal
+ */
+class OptionsActivesSync {
+    private static readonly refreshIntervalMs = 600000
+    private static readonly staleWaitTimeoutMs = 5000
+    private static readonly loadTimeoutMs = 10000
+    private static readonly retryInitialDelayMs = 1000
+    private static readonly retryMaxDelayMs = 30000
+
+    private readonly paramsChangedRequest: SubscribeTradingSettingsOptionTradingGroupParamsChangedV1
+    private reloadPromise: Promise<boolean> | undefined
+    private reloadAgain = false
+    private readonly pushedDuringReload: Map<number, number> = new Map<number, number>()
+    private stale: { promise: Promise<void>, resolve: () => void } | undefined
+    private retryTimer: NodeJS.Timeout | undefined
+    private retryDelayMs = OptionsActivesSync.retryInitialDelayMs
+    private intervalId: NodeJS.Timeout | undefined
+    private closed = false
+
+    private readonly onDisconnected = (): void => {
+        this.markStale()
+    }
+
+    private readonly onReconnected = (): void => {
+        this.markStale()
+        this.requestReload()
+    }
+
+    private readonly onParamsChanged = (event: OptionTradingGroupParamsChangedV1): void => {
+        if (event.commission !== undefined && Number.isFinite(event.activeId)) {
+            this.applyCommission(event.activeId, event.commission)
+            if (this.reloadPromise) {
+                // Newer than the snapshot being loaded: re-apply it once the snapshot lands.
+                this.pushedDuringReload.set(event.activeId, event.commission)
+            }
+        } else {
+            this.requestReload()
+        }
+    }
+
+    constructor(
+        private readonly wsApiClient: WsApiClient,
+        instrumentType: OptionsInstrumentType,
+        private readonly applyInitializationData: (data: InitializationDataV3) => void,
+        private readonly applyCommission: (activeId: number, commission: number) => void,
+    ) {
+        this.paramsChangedRequest = new SubscribeTradingSettingsOptionTradingGroupParamsChangedV1(instrumentType)
+    }
+
+    async start(): Promise<void> {
+        // Subscribe before loading so that no push is lost between the snapshot and the subscription.
+        this.wsApiClient.subscribe(this.paramsChangedRequest, this.onParamsChanged).catch(() => {
+            // Without push updates the data is still re-read after reconnects, on 4117 and periodically.
+        })
+        try {
+            this.applyInitializationData(await this.loadWithTimeout())
+        } catch (e) {
+            this.close()
+            throw e
+        }
+        this.wsApiClient.subscribeOnDisconnected(this.onDisconnected)
+        this.wsApiClient.subscribeOnReconnected(this.onReconnected)
+        this.intervalId = setInterval(() => this.requestReload(), OptionsActivesSync.refreshIntervalMs)
+    }
+
+    /**
+     * Called when an order was rejected with 4117: marks the data stale and re-reads it.
+     */
+    onProfitPercentRejected(): void {
+        this.markStale()
+        this.requestReload()
+    }
+
+    /**
+     * Waits (bounded) until stale data has been re-read. Returns immediately when the data is fresh;
+     * periodic refreshes do not delay orders.
+     */
+    async waitUntilFresh(timeoutMs: number = OptionsActivesSync.staleWaitTimeoutMs): Promise<void> {
+        if (!this.stale) {
+            return
+        }
+        let timer: NodeJS.Timeout | undefined
+        await Promise.race([
+            this.stale.promise,
+            new Promise<void>((resolve) => {
+                timer = setTimeout(resolve, timeoutMs)
+            }),
+        ])
+        clearTimeout(timer)
+    }
+
+    close(): void {
+        this.closed = true
+        if (this.intervalId) {
+            clearInterval(this.intervalId)
+        }
+        if (this.retryTimer) {
+            clearTimeout(this.retryTimer)
+            this.retryTimer = undefined
+        }
+        this.wsApiClient.unsubscribeOnDisconnected(this.onDisconnected)
+        this.wsApiClient.unsubscribeOnReconnected(this.onReconnected)
+        this.wsApiClient.unsubscribe(this.paramsChangedRequest).catch(() => {
+            // The connection may already be closed.
+        })
+        this.markFresh()
+    }
+
+    /**
+     * Starts a re-read, or schedules one more after the in-flight re-read if it may already be outdated.
+     */
+    private requestReload(): void {
+        if (this.closed) {
+            return
+        }
+        if (this.reloadPromise) {
+            this.reloadAgain = true
+            return
+        }
+        void this.reload()
+    }
+
+    private reload(): Promise<boolean> {
+        if (this.reloadPromise) {
+            return this.reloadPromise
+        }
+        if (this.retryTimer) {
+            clearTimeout(this.retryTimer)
+            this.retryTimer = undefined
+        }
+        this.pushedDuringReload.clear()
+        this.reloadPromise = this.loadWithTimeout()
+            .then((data) => {
+                if (this.closed) {
+                    return false
+                }
+                this.applyInitializationData(data)
+                for (const [activeId, commission] of this.pushedDuringReload) {
+                    this.applyCommission(activeId, commission)
+                }
+                this.retryDelayMs = OptionsActivesSync.retryInitialDelayMs
+                this.markFresh()
+                return true
+            }, () => {
+                this.scheduleRetry()
+                return false
+            })
+            .finally(() => {
+                this.reloadPromise = undefined
+                this.pushedDuringReload.clear()
+                if (this.reloadAgain) {
+                    this.reloadAgain = false
+                    this.requestReload()
+                }
+            })
+        return this.reloadPromise
+    }
+
+    /**
+     * Retries a failed re-read with backoff while the data is stale (after a reconnect or a 4117).
+     */
+    private scheduleRetry(): void {
+        if (this.closed || !this.stale || this.retryTimer) {
+            return
+        }
+        this.retryTimer = setTimeout(() => {
+            this.retryTimer = undefined
+            this.requestReload()
+        }, this.retryDelayMs)
+        this.retryDelayMs = Math.min(this.retryDelayMs * 2, OptionsActivesSync.retryMaxDelayMs)
+    }
+
+    private markStale(): void {
+        if (this.stale || this.closed) {
+            return
+        }
+        let resolve!: () => void
+        const promise = new Promise<void>((r) => {
+            resolve = r
+        })
+        this.stale = {promise, resolve}
+    }
+
+    private markFresh(): void {
+        this.stale?.resolve()
+        this.stale = undefined
+    }
+
+    private async loadWithTimeout(): Promise<InitializationDataV3> {
+        let timer: NodeJS.Timeout | undefined
+        try {
+            return await Promise.race([
+                this.wsApiClient.doRequest<InitializationDataV3>(new CallBinaryOptionsGetInitializationDataV4()),
+                new Promise<never>((_, reject) => {
+                    timer = setTimeout(() => reject(new Error('initialization data request timed out')), OptionsActivesSync.loadTimeoutMs)
+                }),
+            ])
+        } finally {
+            clearTimeout(timer)
+        }
+    }
+}
+
+/**
+ * binary-options.get-initialization-data 4.0: same response as 3.0, but personalised by the trading-settings
+ * microservice, i.e. commissions are those of the session's trading group.
+ */
+class CallBinaryOptionsGetInitializationDataV4 implements Request<InitializationDataV3> {
     messageName() {
         return 'sendMessage'
     }
@@ -10871,7 +11349,7 @@ class CallBinaryOptionsGetInitializationDataV3 implements Request<Initialization
     messageBody() {
         return {
             name: 'binary-options.get-initialization-data',
-            version: '3.0',
+            version: '4.0',
             body: {}
         }
     }
